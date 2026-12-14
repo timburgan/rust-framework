@@ -178,7 +178,7 @@ async fn query_info_records_which_queries_joined_and_other_connections_keep_thei
 
     let queries = queries.lock().unwrap().clone();
     let expected = [
-        ("primary", "BEGIN", false),
+        ("primary", "BEGIN IMMEDIATE", false),
         ("primary", "SELECT 1", false),
         ("primary", "SELECT 2", true),
         ("reporting", "SELECT 3", false),
@@ -542,35 +542,34 @@ async fn the_outside_transaction_opt_out() -> laravel::Result<()> {
 }
 
 #[tokio::test]
-async fn a_sqlite_write_after_another_connection_committed_says_to_retry() -> laravel::Result<()> {
+async fn a_sqlite_transaction_holds_the_write_lock_from_begin_immediate() -> laravel::Result<()> {
     let directory = TempDir::new("database-joining-snapshot");
     let url = format!(
-        "sqlite://{}?mode=rwc&journal_mode=wal",
+        "sqlite://{}?mode=rwc&journal_mode=wal&busy_timeout=200",
         directory.join("app.sqlite").display()
     );
     let app = application(ConnectionConfig::new(url));
 
     app.scope(async || {
         create_tables().await?;
-        let error = db::transaction(async |_| {
-            assert_eq!(count("sources").await?, 0, "the read starts the transaction's snapshot");
-            db::default_connection()?
+        db::transaction(async |_| {
+            assert_eq!(count("sources").await?, 0);
+            let error = db::default_connection()?
                 .outside_transaction()
                 .query("INSERT INTO sources (id) VALUES (1)")
                 .insert()
-                .await?;
+                .await
+                .expect_err("BEGIN IMMEDIATE already holds the write lock before the transaction writes");
+            assert!(
+                error.to_string().starts_with("the SQLite database is locked"),
+                "{error}"
+            );
+            assert!(error.to_string().contains("transaction open"), "{error}");
             db::query!("INSERT INTO sources (id) VALUES (2)").insert().await?;
             Ok(())
         })
-        .await
-        .expect_err("the transaction's snapshot is stale");
-        assert!(
-            error
-                .to_string()
-                .starts_with("another connection wrote to the SQLite database"),
-            "{error}"
-        );
-        assert!(error.to_string().contains("transaction_with_attempts"), "{error}");
+        .await?;
+        assert_eq!(count("sources").await?, 1);
         Ok(())
     })
     .await

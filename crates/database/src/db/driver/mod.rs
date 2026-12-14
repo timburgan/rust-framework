@@ -315,6 +315,15 @@ impl DriverConn {
         })
     }
 
+    pub(crate) const fn is_read_only_sqlite(&self) -> bool {
+        match self {
+            #[cfg(feature = "database-sqlite")]
+            Self::Sqlite(conn) => conn.is_read_only(),
+            #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+            _ => false,
+        }
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         match self {
             #[cfg(feature = "database-postgres")]

@@ -678,7 +678,17 @@ impl Locked {
             Lifecycle::Begin => {
                 let total = base + depth;
                 if total == 0 {
-                    ("BEGIN".into(), "BEGIN".into())
+                    // SQLite's deferred BEGIN takes the write lock at the first write. A transaction
+                    // that already read then fails at once (extended code 517) and never waits for
+                    // busy_timeout. BEGIN IMMEDIATE takes the lock here, so the second writer waits.
+                    // Read-only SQLite connections keep BEGIN because BEGIN IMMEDIATE requires write
+                    // access. PostgreSQL and MySQL keep BEGIN because BEGIN IMMEDIATE is SQLite SQL.
+                    let sql = if driver == Driver::Sqlite && !self.physical.connection.is_read_only_sqlite() {
+                        "BEGIN IMMEDIATE"
+                    } else {
+                        "BEGIN"
+                    };
+                    (sql.into(), sql.into())
                 } else {
                     let s = format!("SAVEPOINT laravel_savepoint_{total}");
                     (s.clone(), s)

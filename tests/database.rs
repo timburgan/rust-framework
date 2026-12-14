@@ -1652,6 +1652,122 @@ async fn failed_commit_cancellation_and_panic_discard_callbacks_and_roll_back() 
 }
 
 #[tokio::test]
+async fn sqlite_transactions_serialize_concurrent_read_then_write() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let manager = application().resolve::<DatabaseManager>().await;
+    let mut config = ConnectionConfig::new(format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("read-then-write.sqlite").display()
+    ));
+    config.max_connections = 1;
+    let first = manager.connect(config.clone())?;
+    let second = manager.connect(config)?;
+    first
+        .query("CREATE TABLE counters (id INTEGER PRIMARY KEY, value INTEGER)")
+        .statement()
+        .await?;
+    first.query("INSERT INTO counters VALUES (1, 0)").insert().await?;
+
+    // Self-proving regression test for SQLite's deferred-BEGIN snapshot error (extended code 517):
+    // `first` starts a transaction, reads `value`, and pauses before writing so `second` enters its
+    // transaction while `first` is open. With deferred `BEGIN`, `second` also reads `0` and its
+    // subsequent `UPDATE` fails immediately with SQLITE_BUSY_SNAPSHOT (517) without waiting for
+    // `busy_timeout`. With `BEGIN IMMEDIATE`, `second` waits at `BEGIN IMMEDIATE` until `first`
+    // commits, reads `1`, writes `2`, and both transactions succeed.
+    let first_entered = Arc::new(tokio::sync::Notify::new());
+    let signal_entered = Arc::clone(&first_entered);
+    let writer_one = tokio::spawn({
+        let first = first.clone();
+        async move {
+            first
+                .transaction(async move |tx| {
+                    let current = tx
+                        .query("SELECT value FROM counters WHERE id = 1")
+                        .scalar::<i64>()
+                        .await?
+                        .unwrap();
+                    signal_entered.notify_one();
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    tx.query("UPDATE counters SET value = ? WHERE id = 1")
+                        .bind(current + 1)
+                        .update()
+                        .await?;
+                    Ok(current)
+                })
+                .await
+        }
+    });
+
+    first_entered.notified().await;
+    let second_saw = second
+        .transaction(async |tx| {
+            let current = tx
+                .query("SELECT value FROM counters WHERE id = 1")
+                .scalar::<i64>()
+                .await?
+                .unwrap();
+            tx.query("UPDATE counters SET value = ? WHERE id = 1")
+                .bind(current + 1)
+                .update()
+                .await?;
+            Ok(current)
+        })
+        .await?;
+
+    let first_saw = writer_one.await.unwrap()?;
+    assert_eq!(first_saw, 0);
+    assert_eq!(
+        second_saw, 1,
+        "second transaction must wait for first to commit before reading"
+    );
+    assert_eq!(
+        first
+            .query("SELECT value FROM counters WHERE id = 1")
+            .scalar::<i64>()
+            .await?,
+        Some(2)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_sqlite_transaction_uses_deferred_begin() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("readonly.sqlite");
+    let manager = application().resolve::<DatabaseManager>().await;
+    let mut rw_config = ConnectionConfig::new(format!("sqlite://{}?mode=rwc", path.display()));
+    rw_config.max_connections = 1;
+    let rw = manager.connect(rw_config)?;
+    rw.query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        .statement()
+        .await?;
+    rw.query("INSERT INTO items VALUES (1, 'alpha')").insert().await?;
+
+    let mut ro_config = ConnectionConfig::new(format!("sqlite://{}?mode=ro", path.display()));
+    ro_config.max_connections = 1;
+    let ro = manager.connect(ro_config)?;
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let _guard = ro.listen({
+        let queries = Arc::clone(&queries);
+        move |query| queries.lock().unwrap().push(query.sql.clone())
+    });
+
+    let name = ro
+        .transaction(async |tx| {
+            Ok(tx
+                .query("SELECT name FROM items WHERE id = 1")
+                .scalar::<String>()
+                .await?)
+        })
+        .await?;
+    assert_eq!(name.as_deref(), Some("alpha"));
+    let queries = queries.lock().unwrap().clone();
+    assert!(queries.contains(&"BEGIN".to_string()), "{queries:?}");
+    assert!(!queries.contains(&"BEGIN IMMEDIATE".to_string()), "{queries:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn retries_roll_back_busy_attempts_and_only_dispatch_successful_attempt_callbacks() -> laravel::Result<()> {
     let directory = tempfile::tempdir()?;
     let manager = application().resolve::<DatabaseManager>().await;
@@ -1662,43 +1778,45 @@ async fn retries_roll_back_busy_attempts_and_only_dispatch_successful_attempt_ca
     config.max_connections = 1;
     let connection = manager.connect(config.clone())?;
     let blocker = manager.connect(config)?;
+    let mut instant_busy = ConnectionConfig::new(format!(
+        "sqlite://{}?mode=rwc&busy_timeout=0",
+        directory.path().join("retry.sqlite").display()
+    ));
+    instant_busy.max_connections = 1;
+    let contester = manager.connect(instant_busy)?;
     connection
         .query("CREATE TABLE records (id INTEGER PRIMARY KEY, value INTEGER)")
         .statement()
         .await?;
     connection.query("INSERT INTO records VALUES (1, 0)").insert().await?;
-    let mut locked = blocker.begin().await?;
-    locked
-        .query("UPDATE records SET value = 99 WHERE id = 1")
-        .update()
-        .await?;
-    let lock = Arc::new(tokio::sync::Mutex::new(Some(locked)));
+
     let records = Arc::new(Mutex::new(Vec::new()));
     let attempts = Arc::new(AtomicUsize::new(0));
     connection
         .transaction_with_attempts(3, {
             let attempts = Arc::clone(&attempts);
-            let lock = Arc::clone(&lock);
             let records = Arc::clone(&records);
+            let contester = contester.clone();
             async move |tx| {
                 let attempt = attempts.fetch_add(1, Ordering::SeqCst) as i64 + 1;
-                let lock = Arc::clone(&lock);
-                tx.query("PRAGMA busy_timeout = 0").statement().await?;
                 record_after_commit(Arc::clone(&records), attempt).await?;
                 let child = tx.begin().await?;
                 child.after_commit(push(&records, 100 + attempt)).await?;
                 child.commit().await?;
-                let result = tx
-                    .query("UPDATE records SET value = value + 1 WHERE id = 1")
+                tx.query("UPDATE records SET value = value + 1 WHERE id = 1")
                     .update()
-                    .await;
+                    .await?;
                 if attempt == 1 {
-                    let error = result.unwrap_err();
-                    assert!(error.is::<DatabaseError>());
-                    lock.lock().await.take().unwrap().rollback().await?;
-                    return Err(error);
+                    // Produce a genuine SQLITE_BUSY error while this transaction holds the write
+                    // lock so attempt 1 rolls back its write and discards its after-commit hooks.
+                    let busy = contester
+                        .query("UPDATE records SET value = 99 WHERE id = 1")
+                        .update()
+                        .await
+                        .unwrap_err();
+                    assert!(busy.is::<DatabaseError>());
+                    return Err(busy);
                 }
-                result?;
                 Ok(())
             }
         })
@@ -1715,28 +1833,79 @@ async fn retries_roll_back_busy_attempts_and_only_dispatch_successful_attempt_ca
         1
     );
 
+    // A busy BEGIN IMMEDIATE retries across attempts when the holder releases the lock in time,
+    // and returns the busy error without entering the callback once attempts are exhausted.
+    let mut short = ConnectionConfig::new(format!(
+        "sqlite://{}?mode=rwc&busy_timeout=50",
+        directory.path().join("retry.sqlite").display()
+    ));
+    short.max_connections = 1;
+    let waiter = manager.connect(short)?;
+    let begin_attempts = Arc::new(AtomicUsize::new(0));
+    waiter.before_starting_transaction({
+        let begin_attempts = Arc::clone(&begin_attempts);
+        move |_, _| {
+            begin_attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    });
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::clone(&hold);
+    let holder = tokio::spawn({
+        let blocker = blocker.clone();
+        async move {
+            let mut locked = blocker.begin().await?;
+            locked
+                .query("UPDATE records SET value = 99 WHERE id = 1")
+                .update()
+                .await?;
+            release.notify_one();
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            locked.rollback().await?;
+            Ok::<(), laravel::Error>(())
+        }
+    });
+    hold.notified().await;
+    waiter
+        .transaction_with_attempts(4, async |tx| {
+            tx.query("UPDATE records SET value = value + 1 WHERE id = 1")
+                .update()
+                .await?;
+            Ok(())
+        })
+        .await?;
+    holder.await.unwrap()?;
+    assert_eq!(
+        connection
+            .query("SELECT value FROM records WHERE id = 1")
+            .scalar::<i64>()
+            .await?,
+        Some(2)
+    );
+
     let mut locked = blocker.begin().await?;
     locked
         .query("UPDATE records SET value = 99 WHERE id = 1")
         .update()
         .await?;
     attempts.store(0, Ordering::SeqCst);
-    let result = connection
+    begin_attempts.store(0, Ordering::SeqCst);
+    let result = waiter
         .transaction_with_attempts(3, {
             let attempts = Arc::clone(&attempts);
-            let records = Arc::clone(&records);
-            async move |tx| {
+            async move |_| {
                 attempts.fetch_add(1, Ordering::SeqCst);
-                let records = Arc::clone(&records);
-                record_after_commit(records, 9).await?;
-                tx.query("UPDATE records SET value = 100 WHERE id = 1").update().await?;
                 Ok(())
             }
         })
         .await;
     assert!(result.unwrap_err().is::<DatabaseError>());
-    assert_eq!(attempts.load(Ordering::SeqCst), 3);
-    assert_eq!(*records.lock().unwrap(), [102, 2]);
+    assert_eq!(attempts.load(Ordering::SeqCst), 0, "begin fails before the callback");
+    assert_eq!(
+        begin_attempts.load(Ordering::SeqCst),
+        3,
+        "transaction_with_attempts(3) should retry busy BEGIN IMMEDIATE 3 times"
+    );
     locked.rollback().await?;
     attempts.store(0, Ordering::SeqCst);
     let result = connection
@@ -1855,6 +2024,7 @@ async fn module_helpers_run_transactions_and_listen_on_the_default_connection() 
                 queries.contains(&"SELECT value FROM records ORDER BY value".to_string()),
                 "{queries:?}"
             );
+            assert!(queries.contains(&"BEGIN IMMEDIATE".to_string()), "{queries:?}");
             Ok::<_, laravel::Error>(())
         }
     })

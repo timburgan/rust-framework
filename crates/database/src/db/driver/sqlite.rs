@@ -80,6 +80,7 @@ pub(crate) struct SqliteConn {
     interrupt: Arc<InterruptHandle>,
     closed: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    read_only: bool,
 }
 
 struct CancelGuard<'a> {
@@ -110,6 +111,7 @@ impl SqliteConn {
         options: &SqliteOptions,
         deadline: tokio::time::Instant,
     ) -> Result<Self, DatabaseError> {
+        let read_only = options.read_only;
         let options = options.clone();
         let (init_tx, init_rx) = oneshot::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
@@ -160,7 +162,12 @@ impl SqliteConn {
             interrupt: Arc::new(interrupt),
             closed,
             worker: Some(worker),
+            read_only,
         })
+    }
+
+    pub(crate) const fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub(crate) fn is_closed(&self) -> bool {
