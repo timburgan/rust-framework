@@ -1,4 +1,4 @@
-# Begin read-write SQLite transactions with `BEGIN IMMEDIATE`
+# SQLite 500 errors 
 
 ### The problem
 
@@ -27,6 +27,8 @@ connection.transaction(async |_| {
 Right now, `transaction()` sends a plain `BEGIN`. In SQLite, `BEGIN` is deferred — it does not take the write lock until the `UPDATE` runs. If request 1 commits while request 2 is between its `SELECT` and its `UPDATE`, SQLite rejects request 2 on the spot with `SQLITE_BUSY_SNAPSHOT` (extended error code 517). It never waits for `busy_timeout`. Instead of seeing *"That seat was just taken."* (or having their booking go through), the user hits a 500 error.
 
 ### The fix and why it's safe
+
+The approach I've taken on this PR is the same approach Rails 8 used to make SQLite prod-ready and battle tested, that I also use myself in prod for a biz with paying customers using Rails backend. The tests I've included in this PR and notes below also prove before/after also 
 
 Start read-write SQLite transactions with `BEGIN IMMEDIATE` ([`transaction.rs:686-690`](https://github.com/timburgan/rust-framework/blob/161952c/crates/database/src/db/transaction.rs#L686-L690)). That takes the write lock when the transaction opens, so request 2 waits through `busy_timeout` until request 1 commits, then reads the updated row and runs cleanly.
 
